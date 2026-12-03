@@ -122,15 +122,34 @@ Useful switches:
 
 ## Administrator privileges
 
-Changing a network adapter requires Administrator rights.
+Changing a network adapter requires either Administrator rights **or** an
+account in the built-in Windows **Network Configuration Operators** group.
 
-On start-up the application checks whether it is elevated. If it is not, it
-restarts itself through the standard Windows UAC prompt, preserving its
-arguments. **You never need to open a command prompt as Administrator.**
+On start-up the application checks whether it is elevated. If it is not, and
+the account is not a Network Configuration Operator, it restarts itself
+through the standard Windows UAC prompt, preserving its arguments. **You never
+need to open a command prompt as Administrator.**
+
+### Working without Administrator rights
+
+Windows lets members of Network Configuration Operators change TCP/IP
+settings without elevation. An administrator adds the account once, from an
+elevated PowerShell (replace the member with the technician's account):
+
+```powershell
+Add-LocalGroupMember -SID S-1-5-32-556 -Member "COMPUTER\technician"
+```
+
+Sign out and back in for the membership to take effect. From then on the
+application starts without a UAC prompt, and applies changes, DHCP switches and
+rollbacks through `netsh`, which is the interface Windows opens to this group.
+DNS, firewall and other settings stay out of reach, as they always were.
 
 The header shows the current state:
 
 - `● Administrator` — network changes are possible.
+- `● Network Configuration Operator` — network changes are possible without
+  elevation.
 - `⚠ Administrator privileges required` — you can still inspect adapters;
   the **Restart as Administrator** button appears next to it.
 

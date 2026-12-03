@@ -82,6 +82,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     from app.security.elevation import (
         check_supported_platform,
         is_elevated,
+        is_network_operator,
         relaunch_as_admin,
         was_relaunched,
     )
@@ -93,8 +94,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # -- 2. elevation ----------------------------------------------------
     elevated = is_elevated()
-    log.info("Administrator: %s", elevated)
-    if not elevated and not arguments.no_elevate and not was_relaunched():
+    operator = is_network_operator()
+    log.info("Administrator: %s  Network Configuration Operator: %s", elevated, operator)
+    # A Network Configuration Operator can change IP settings unelevated, so
+    # there is no reason to show a UAC prompt to one.
+    if (
+        not elevated
+        and not operator
+        and not arguments.no_elevate
+        and not was_relaunched()
+    ):
         log.info("Not elevated; requesting Administrator privileges")
         if relaunch_as_admin():
             log.info("Elevated instance started; exiting this one")

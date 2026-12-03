@@ -189,6 +189,93 @@ function Set-StaticViaWmi([int]$idx, $addresses, $masks, $gateway) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Non-administrator path. The NetTCPIP cmdlets and the WMI methods above need
+# an elevated token, but Windows lets members of the built-in "Network
+# Configuration Operators" group change TCP/IP settings through netsh without
+# elevation. When this process is not elevated, every mutating operation goes
+# through these functions instead.
+# ---------------------------------------------------------------------------
+$IsAdmin = ([Security.Principal.WindowsPrincipal] `
+            [Security.Principal.WindowsIdentity]::GetCurrent()
+           ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+function Assert-Ipv4([string]$value) {
+    # Defence in depth: values are validated before they get here, but they
+    # become netsh arguments, so only a plain dotted quad is ever accepted.
+    $parsed = $null
+    if ($value -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
+        -not [System.Net.IPAddress]::TryParse($value, [ref]$parsed)) {
+        throw ('Invalid IPv4 value: ' + $value)
+    }
+    return $value
+}
+
+function Invoke-Netsh([string[]]$arguments) {
+    # Arguments are passed as an array, never assembled into a command line.
+    $ErrorActionPreference = 'Continue'
+    $netsh = Join-Path $env:SystemRoot 'System32\netsh.exe'
+    $output = (& $netsh @arguments 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        if (-not $output) { $output = 'netsh failed with exit code ' + [string]$LASTEXITCODE }
+        throw $output
+    }
+    return $output
+}
+
+function Clear-DefaultRoutesNetsh([int]$idx) {
+    foreach ($store in @('active', 'persistent')) {
+        try {
+            [void](Invoke-Netsh @('interface', 'ipv4', 'delete', 'route',
+                                  'prefix=0.0.0.0/0', ('interface=' + [string]$idx),
+                                  ('store=' + $store)))
+        } catch {
+            # No default route in this store - nothing to remove.
+        }
+    }
+}
+
+function Set-StaticNetsh([int]$idx, $addresses, $masks, $gateway) {
+    # 'set address' replaces every IPv4 address on the interface and turns
+    # DHCP off in one step; further addresses are then added as secondary.
+    Clear-DefaultRoutesNetsh $idx
+    $setArgs = @('interface', 'ipv4', 'set', 'address', ('name=' + [string]$idx),
+                 'source=static',
+                 ('address=' + (Assert-Ipv4 ([string]@($addresses)[0]))),
+                 ('mask=' + (Assert-Ipv4 ([string]@($masks)[0]))))
+    if ($gateway) {
+        $setArgs += ('gateway=' + (Assert-Ipv4 ([string]$gateway)))
+        $setArgs += 'gwmetric=1'
+    } else {
+        $setArgs += 'gateway=none'
+    }
+    [void](Invoke-Netsh $setArgs)
+
+    for ($i = 1; $i -lt @($addresses).Count; $i++) {
+        $extra = [string]@($addresses)[$i]
+        Step ('Restoring additional address ' + $extra)
+        try {
+            [void](Invoke-Netsh @('interface', 'ipv4', 'add', 'address',
+                                  ('name=' + [string]$idx),
+                                  ('address=' + (Assert-Ipv4 $extra)),
+                                  ('mask=' + (Assert-Ipv4 ([string]@($masks)[$i]))),
+                                  'skipassource=true'))
+        } catch {
+            Step ('Could not restore ' + $extra + ': ' + $_.Exception.Message)
+        }
+    }
+}
+
+function Set-DhcpNetsh([int]$idx) {
+    Step 'Removing static default gateway routes'
+    Clear-DefaultRoutesNetsh $idx
+    Step 'Enabling DHCP on the interface'
+    # Switching the source to DHCP also drops the manual addresses, and
+    # Windows starts requesting a lease straight away.
+    [void](Invoke-Netsh @('interface', 'ipv4', 'set', 'address',
+                          ('name=' + [string]$idx), 'source=dhcp'))
+}
+
 try {
     $raw = [Console]::In.ReadToEnd()
     if (-not $raw) { Emit $false 'No parameters received.' 'no_params' $null; exit 0 }
@@ -212,6 +299,22 @@ try {
 
         'set_static' {
             $idx = [int]$p.ifIndex
+
+            if (-not $IsAdmin) {
+                $allAddresses = @([string]$p.ipAddress)
+                $allMasks     = @([string]$p.subnetMask)
+                if ($p.additional) {
+                    foreach ($extra in $p.additional) {
+                        $allAddresses += [string]$extra.address
+                        $allMasks     += [string]$extra.subnetMask
+                    }
+                }
+                Step 'Not elevated; applying through netsh'
+                Step ('Assigning ' + [string]$p.ipAddress + '/' + [string]$p.subnetMask)
+                Set-StaticNetsh $idx $allAddresses $allMasks $p.gateway
+                Emit $true '' '' $null
+                break
+            }
 
             Step 'Switching the interface off DHCP'
             $dhcpOff = Disable-Dhcp $idx
@@ -276,6 +379,12 @@ try {
 
         'set_dhcp' {
             $idx = [int]$p.ifIndex
+            if (-not $IsAdmin) {
+                Step 'Not elevated; applying through netsh'
+                Set-DhcpNetsh $idx
+                Emit $true '' '' $null
+                break
+            }
             Step 'Removing static default gateway routes'
             Clear-DefaultRoutes $idx
 
@@ -307,6 +416,25 @@ try {
 
         'restore' {
             $idx = [int]$p.ifIndex
+            if (-not $IsAdmin) {
+                Step 'Not elevated; restoring through netsh'
+                if ([bool]$p.dhcpEnabled -or @($p.addresses).Count -eq 0) {
+                    Set-DhcpNetsh $idx
+                } else {
+                    $gateway = $null
+                    if ($p.gateways -and @($p.gateways).Count -gt 0) { $gateway = [string]@($p.gateways)[0] }
+                    $restoreAddresses = @()
+                    $restoreMasks     = @()
+                    foreach ($addr in @($p.addresses)) {
+                        $restoreAddresses += [string]$addr.address
+                        $restoreMasks     += [string]$addr.subnetMask
+                    }
+                    Step 'Restoring the previous static configuration'
+                    Set-StaticNetsh $idx $restoreAddresses $restoreMasks $gateway
+                }
+                Emit $true '' '' $null
+                break
+            }
             if ([bool]$p.dhcpEnabled) {
                 Step 'Restoring DHCP'
                 Clear-DefaultRoutes $idx
@@ -567,11 +695,13 @@ class PowerShellRunner:
 _ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
     (
         "access is denied",
-        "Windows denied the change. Administrator privileges are required.",
+        "Windows denied the change. Administrator privileges are required, "
+        "or an account in the Network Configuration Operators group.",
     ),
     (
         "requested operation requires elevation",
-        "Windows denied the change. Administrator privileges are required.",
+        "Windows denied the change. Administrator privileges are required, "
+        "or an account in the Network Configuration Operators group.",
     ),
     (
         "already exists",

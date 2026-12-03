@@ -57,8 +57,10 @@ from app.models.configuration import (
 from app.network.ip_manager import NetworkManager
 from app.network.validator import validate
 from app.security.elevation import (
+    can_configure_network,
     elevation_status_text,
     is_elevated,
+    is_network_operator,
     relaunch_as_admin,
     windows_version,
 )
@@ -220,14 +222,15 @@ class MainWindow(QMainWindow):
 
         self.admin_label = QLabel()
         self.admin_label.setToolTip(
-            "Administrator privileges are required to change network settings."
+            "Changing network settings needs Administrator privileges, or an "
+            "account in the Network Configuration Operators group."
         )
         header.addWidget(self.admin_label)
 
         self.elevate_button = QPushButton("Restart as Administrator")
         self.elevate_button.setObjectName("SubtleButton")
         self.elevate_button.clicked.connect(self.request_elevation)
-        self.elevate_button.setVisible(not is_elevated())
+        self.elevate_button.setVisible(not can_configure_network())
         header.addWidget(self.elevate_button)
 
         self.theme_button = QPushButton("Light" if self.palette_name == "dark" else "Dark")
@@ -275,9 +278,9 @@ class MainWindow(QMainWindow):
         self.settings.save()
 
     def _update_admin_label(self) -> None:
-        elevated = is_elevated()
-        icon = ICON_ACTIVE if elevated else ICON_WARN
-        colour = status_color(self.palette, "success" if elevated else "warning")
+        allowed = can_configure_network()
+        icon = ICON_ACTIVE if allowed else ICON_WARN
+        colour = status_color(self.palette, "success" if allowed else "warning")
         self.admin_label.setText(f"{icon}  {elevation_status_text()}")
         self.admin_label.setStyleSheet(
             f"color: {colour}; font-weight: 600; font-size: 13px;"
@@ -287,7 +290,7 @@ class MainWindow(QMainWindow):
     # Elevation
     # =====================================================================
     def request_elevation(self) -> None:
-        if is_elevated():
+        if can_configure_network():
             return
         if relaunch_as_admin():
             log.info("Elevated instance started; closing this one")
@@ -298,7 +301,10 @@ class MainWindow(QMainWindow):
                 self.palette,
                 "Administrator privileges were not granted.",
                 "Network configuration cannot be changed without Administrator "
-                "privileges. You can keep viewing adapter information.",
+                "privileges. You can keep viewing adapter information.\n\n"
+                "To change IP settings without Administrator rights, ask an "
+                "administrator to add your account to the 'Network "
+                "Configuration Operators' group, then sign out and back in.",
             ).exec()
 
     # =====================================================================
@@ -339,7 +345,11 @@ class MainWindow(QMainWindow):
 
     def _update_apply_state(self) -> None:
         """Keep Apply disabled unless the request is complete and valid."""
-        ready = self.adapter_panel.is_ready and not self.lock.busy and is_elevated()
+        ready = (
+            self.adapter_panel.is_ready
+            and not self.lock.busy
+            and can_configure_network()
+        )
         self.adapter_panel.apply_button.setEnabled(ready)
 
         config = self.adapter_panel.configuration()
@@ -475,7 +485,7 @@ class MainWindow(QMainWindow):
     def _begin_apply(
         self, adapter: Adapter, config: IPConfiguration, source: str = "manual"
     ) -> None:
-        if not is_elevated():
+        if not can_configure_network():
             self.request_elevation()
             return
 
@@ -860,6 +870,7 @@ class MainWindow(QMainWindow):
             f"{__app_name__} {__version__}",
             f"Windows           : {windows_version()}",
             f"Administrator     : {'yes' if is_elevated() else 'no'}",
+            f"Network operator  : {'yes' if is_network_operator() else 'no'}",
             f"Data directory    : {data_dir()}",
             f"Log directory     : {log_dir()}",
             f"Adapters detected : {len(self._adapters)}",

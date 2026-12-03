@@ -40,6 +40,59 @@ def is_elevated() -> bool:
         return False
 
 
+# Well-known SID of the built-in "Network Configuration Operators" group.
+# Windows lets its members change TCP/IP settings without elevation, which is
+# how a standard (non-administrator) account can use this application.
+NETWORK_OPERATORS_SID = "S-1-5-32-556"
+
+
+def is_network_operator() -> bool:
+    """True when the current token is a member of Network Configuration Operators.
+
+    Uses CheckTokenMembership, which honours the effective token (including
+    deny-only group SIDs under UAC filtering), rather than a raw group list.
+    """
+    if not is_windows():
+        return False
+    try:
+        from ctypes import wintypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32.ConvertStringSidToSidW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+        advapi32.CheckTokenMembership.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi32.CheckTokenMembership.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        sid = ctypes.c_void_p()
+        if not advapi32.ConvertStringSidToSidW(NETWORK_OPERATORS_SID, ctypes.byref(sid)):
+            return False
+        try:
+            member = wintypes.BOOL(False)
+            if not advapi32.CheckTokenMembership(None, sid, ctypes.byref(member)):
+                return False
+            return bool(member.value)
+        finally:
+            kernel32.LocalFree(sid)
+    except Exception as exc:  # pragma: no cover - defensive
+        log.warning("Could not determine Network Configuration Operators membership: %s", exc)
+        return False
+
+
+def can_configure_network() -> bool:
+    """True when this process may change IP settings, elevated or not."""
+    return is_elevated() or is_network_operator()
+
+
 def was_relaunched() -> bool:
     """True when this process is the result of an elevation attempt."""
     return ELEVATION_MARKER in sys.argv
@@ -105,7 +158,11 @@ def relaunch_as_admin(extra_arguments: Sequence[str] = ()) -> bool:
 
 
 def elevation_status_text() -> str:
-    return "Administrator" if is_elevated() else "Administrator privileges required"
+    if is_elevated():
+        return "Administrator"
+    if is_network_operator():
+        return "Network Configuration Operator"
+    return "Administrator privileges required"
 
 
 def windows_version() -> str:
