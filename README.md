@@ -434,7 +434,9 @@ This produces `dist/IP_CHANGER.exe`:
 - a single self-contained file (~48 MB)
 - no console window
 - an application icon and version information
-- an embedded manifest requesting Administrator elevation
+- an `asInvoker` manifest: the executable starts as the current user and asks
+  for elevation itself only when the account cannot change IP settings
+  (so a Network Configuration Operator is never shown a UAC prompt)
 - no Python installation required on the target machine
 
 Options: `--clean` removes previous artefacts, `--test` runs the suite first

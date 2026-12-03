@@ -1,8 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller specification for IP_CHANGER.
 
-Produces a single-file, windowed (no console) executable that requests
-Administrator elevation through its manifest (specification section 48).
+Produces a single-file, windowed (no console) executable (specification
+section 48). It runs as the invoking user and elevates itself when needed.
 
 Build with:
     python build/build.py
@@ -78,8 +78,11 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # Request elevation via the embedded manifest (section 21).
-    uac_admin=True,
+    # asInvoker, not requireAdministrator. A manifest demanding elevation
+    # stops a standard account at a credential prompt, even one in Network
+    # Configuration Operators that can change IP settings unelevated. The
+    # application requests UAC itself when it actually needs it (app/main.py).
+    uac_admin=False,
     uac_uiaccess=False,
     icon=str(ICON) if ICON.exists() else None,
     version=str(VERSION_FILE) if VERSION_FILE.exists() else None,

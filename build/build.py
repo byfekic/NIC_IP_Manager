@@ -6,12 +6,15 @@ Usage:
     python build/build.py --test     run the test suite before building
 
 The result is dist/IP_CHANGER.exe: a single file, no console window, with an
-icon, version information and an Administrator manifest.
+icon and version information. It runs as the invoking user and elevates itself
+only when it has to (see app/main.py).
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib
+import re
 import shutil
 import subprocess
 import sys
@@ -97,15 +100,47 @@ def run_tests() -> bool:
     return result.returncode == 0
 
 
-def build() -> int:
-    try:
-        import PyInstaller  # noqa: F401
-    except ImportError:
+# Modules the executable cannot start without. PyInstaller only *warns* when
+# an import cannot be resolved and still produces an executable, which then
+# dies on launch with "No module named 'PySide6'". So these are checked in the
+# building interpreter first, and the warning file is checked afterwards.
+REQUIRED_MODULES = ("PyInstaller", "PySide6", "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets")
+CRITICAL_PACKAGES = ("PySide6", "shiboken6")
+
+
+def check_build_environment() -> bool:
+    missing = []
+    for name in REQUIRED_MODULES:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            missing.append(name)
+    if missing:
         print(
-            "\nPyInstaller is not installed.\n"
-            "  pip install -r requirements-dev.txt",
+            f"\nThis Python cannot build IP_CHANGER: {', '.join(missing)} not installed.\n"
+            f"  interpreter : {sys.executable}\n"
+            f"  fix         : \"{sys.executable}\" -m pip install -r requirements-dev.txt\n"
+            "  or run the build with a Python that already has them, e.g. py -3.13 build/build.py",
             file=sys.stderr,
         )
+        return False
+    print(f"  interpreter      : {sys.executable}")
+    return True
+
+
+def missing_critical_modules() -> list[str]:
+    """Critical modules PyInstaller reported as unresolved during the build."""
+    found: list[str] = []
+    for warn_file in WORK.rglob("warn-*.txt"):
+        for line in warn_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = re.match(r"missing module named '?([\w.]+)'?", line)
+            if match and match.group(1).split(".")[0] in CRITICAL_PACKAGES:
+                found.append(match.group(1))
+    return sorted(set(found))
+
+
+def build() -> int:
+    if not check_build_environment():
         return 1
 
     command = [
@@ -131,13 +166,24 @@ def build() -> int:
         print("\nBuild reported success but IP_CHANGER.exe was not produced.", file=sys.stderr)
         return 1
 
+    unresolved = missing_critical_modules()
+    if unresolved:
+        executable.unlink(missing_ok=True)
+        print(
+            "\nPyInstaller could not bundle: " + ", ".join(unresolved) + "\n"
+            "The executable would fail on start, so it has been deleted.",
+            file=sys.stderr,
+        )
+        return 1
+
     size_mb = executable.stat().st_size / (1024 * 1024)
     print("\n" + "=" * 60)
     print(f"  Built: {executable}")
     print(f"  Size : {size_mb:.1f} MB")
     print("=" * 60)
     print(
-        "\nThe executable requests Administrator privileges when started.\n"
+        "\nThe executable starts as the current user. It asks for Administrator\n"
+        "privileges itself unless the account is a Network Configuration Operator.\n"
         "It is self-contained: Python does not need to be installed on the\n"
         "target machine."
     )
