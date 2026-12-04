@@ -54,6 +54,7 @@ $steps = New-Object System.Collections.ArrayList
 function Step([string]$text) { [void]$steps.Add($text) }
 
 function Emit($ok, $error, $code, $data) {
+    if ($script:NetshDryRun) { $data = [ordered]@{ netsh = @($script:NetshCalls) } }
     $envelope = [ordered]@{
         ok    = [bool]$ok
         error = [string]$error
@@ -200,6 +201,15 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal] `
             [Security.Principal.WindowsIdentity]::GetCurrent()
            ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
+# Decided once the parameters are read. Two test-only switches exist, and both
+# can only steer the script towards the *less* privileged path:
+#   forceNetsh  - take the netsh path even when elevated (CI runs elevated);
+#   netshDryRun - additionally record each netsh argument list instead of
+#                 running it, and return the list as data.
+$script:UseNetsh    = -not $IsAdmin
+$script:NetshDryRun = $false
+$script:NetshCalls  = New-Object System.Collections.ArrayList
+
 function Assert-Ipv4([string]$value) {
     # Defence in depth: values are validated before they get here, but they
     # become netsh arguments, so only a plain dotted quad is ever accepted.
@@ -213,6 +223,10 @@ function Assert-Ipv4([string]$value) {
 
 function Invoke-Netsh([string[]]$arguments) {
     # Arguments are passed as an array, never assembled into a command line.
+    if ($script:NetshDryRun) {
+        [void]$script:NetshCalls.Add(($arguments -join ' '))
+        return ''
+    }
     $ErrorActionPreference = 'Continue'
     $netsh = Join-Path $env:SystemRoot 'System32\netsh.exe'
     $output = (& $netsh @arguments 2>&1 | Out-String).Trim()
@@ -281,6 +295,8 @@ try {
     if (-not $raw) { Emit $false 'No parameters received.' 'no_params' $null; exit 0 }
     $p = $raw | ConvertFrom-Json
     $op = [string]$p.op
+    $script:NetshDryRun = [bool]$p.netshDryRun
+    $script:UseNetsh    = (-not $IsAdmin) -or [bool]$p.forceNetsh -or $script:NetshDryRun
 
     switch ($op) {
 
@@ -300,7 +316,7 @@ try {
         'set_static' {
             $idx = [int]$p.ifIndex
 
-            if (-not $IsAdmin) {
+            if ($script:UseNetsh) {
                 $allAddresses = @([string]$p.ipAddress)
                 $allMasks     = @([string]$p.subnetMask)
                 if ($p.additional) {
@@ -309,7 +325,7 @@ try {
                         $allMasks     += [string]$extra.subnetMask
                     }
                 }
-                Step 'Not elevated; applying through netsh'
+                Step 'Applying through netsh'
                 Step ('Assigning ' + [string]$p.ipAddress + '/' + [string]$p.subnetMask)
                 Set-StaticNetsh $idx $allAddresses $allMasks $p.gateway
                 Emit $true '' '' $null
@@ -379,8 +395,8 @@ try {
 
         'set_dhcp' {
             $idx = [int]$p.ifIndex
-            if (-not $IsAdmin) {
-                Step 'Not elevated; applying through netsh'
+            if ($script:UseNetsh) {
+                Step 'Applying through netsh'
                 Set-DhcpNetsh $idx
                 Emit $true '' '' $null
                 break
@@ -416,8 +432,8 @@ try {
 
         'restore' {
             $idx = [int]$p.ifIndex
-            if (-not $IsAdmin) {
-                Step 'Not elevated; restoring through netsh'
+            if ($script:UseNetsh) {
+                Step 'Restoring through netsh'
                 if ([bool]$p.dhcpEnabled -or @($p.addresses).Count -eq 0) {
                     Set-DhcpNetsh $idx
                 } else {
@@ -717,6 +733,16 @@ _ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
         "not found",
         "Windows could not find the network interface. "
         "It may have been disabled or removed.",
+    ),
+    (
+        # netsh's wording when the interface index no longer exists.
+        "volume label syntax is incorrect",
+        "Windows could not find the network interface. "
+        "It may have been disabled or removed.",
+    ),
+    (
+        "invalid ipv4 value",
+        "The configuration contains a value that is not a valid IPv4 address.",
     ),
     (
         "invalid parameter",

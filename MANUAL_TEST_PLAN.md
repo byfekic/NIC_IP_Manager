@@ -474,6 +474,47 @@ Repeat using `Ctrl+Enter`, and again from a preset's **APPLY**.
 
 ---
 
+## 35. Standard account in Network Configuration Operators
+
+Changes made without Administrator rights go through `netsh`. CI can only
+check the commands it would run; this is the test that proves they work.
+
+**Setup** Use a **standard** (non-administrator) account. From an elevated
+PowerShell, an administrator adds it to the group, then the account signs
+out and back in:
+```powershell
+Add-LocalGroupMember -SID S-1-5-32-556 -Member "COMPUTER\technician"
+```
+Check with `whoami /groups`: *Network Configuration Operators* is listed.
+Start from an adapter on DHCP with a second, test-only adapter or a lab
+network, so a bad step cannot cut off the connection you need.
+
+**Steps**
+1. Start `IP_CHANGER.exe` normally (no arguments).
+2. Apply a static address, mask and gateway.
+3. Change only the address and apply again.
+4. Add a secondary address manually (test 33), change the primary again.
+5. Switch the adapter back to DHCP.
+6. Apply a static configuration whose gateway is unreachable, so verification
+   fails and the previous configuration is restored (test 17).
+7. Remove the account from the group, sign out and in, start the application.
+
+**Expected**
+- Steps 1–6: **no UAC prompt at any point**. The header shows
+  `● Network Configuration Operator` and Apply is enabled.
+- After each change, `ipconfig /all` matches what was applied: one primary
+  address, the gateway set (or none), DHCP off for static and on for DHCP.
+- Step 3: the old address is gone. Step 4: the secondary survives.
+- Step 5: the static gateway is gone, not left behind next to the DHCP one
+  (`route print 0.0.0.0`).
+- Step 6: the rollback restores the previous configuration exactly.
+- The history and log show the steps "Applying through netsh" or
+  "Restoring through netsh".
+- Step 7: the application asks for UAC as before; declining leaves it
+  read-only (tests 15 and 29), and the error explains the group option.
+
+---
+
 ## Sign-off
 
 | Test | Result | Notes |
@@ -504,6 +545,7 @@ Repeat using `Ctrl+Enter`, and again from a preset's **APPLY**.
 | 32 Rollback, disconnected static | | |
 | 33 Address is replaced, not added | | |
 | 34 Apply is immediate (no prompt) | | |
+| 35 Network Configuration Operator | | |
 | 23 Duplicate address | | |
 | 24 Import / export | | |
 | 25 Dry run | | |
